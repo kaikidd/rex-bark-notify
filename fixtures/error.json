@@ -1,0 +1,27 @@
+{
+  "event": {
+    "creator_name": "com.superlogical.terminal",
+    "name": "program_status_changed",
+    "session_id": "session:01a2219a-db69-76ca-9091-d2df046a50cd",
+    "block_id": "block:01a2219a-db69-7a48-995e-a72e89b68a9c",
+    "id": "deploy/eu-west",
+    "reason": "report",
+    "record": {
+      "effective_app": "terraform",
+      "id": "deploy/eu-west",
+      "state": "error",
+      "title": "EU West",
+      "msg": "Apply failed: IAM permission denied",
+      "owner": { "name": "terraform", "pid": 42102 }
+    }
+  },
+  "context": {
+    "session_id": "session:01a2219a-db69-76ca-9091-d2df046a50cd",
+    "session_label": "infra",
+    "window_id": "window:01a2219a-db7d-7399-8298-4f87a2e00f65",
+    "window_label": "Prod",
+    "block_id": "block:01a2219a-db69-7a48-995e-a72e89b68a9c",
+    "block_label": "shell",
+    "terminal_title": "terraform apply"
+  }
+}

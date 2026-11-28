@@ -1,0 +1,27 @@
+{
+  "event": {
+    "creator_name": "com.superlogical.terminal",
+    "name": "program_status_changed",
+    "session_id": "session:01a2219a-db69-76ca-9091-d2df046a50cc",
+    "block_id": "block:01a2219a-db69-7a48-995e-a72e89b68a9b",
+    "id": "",
+    "reason": "report",
+    "record": {
+      "app": "codex",
+      "effective_app": "codex",
+      "state": "blocked",
+      "kind": "permission",
+      "msg": "Approve running database migration?",
+      "owner": { "name": "codex", "pid": 42101 }
+    }
+  },
+  "context": {
+    "session_id": "session:01a2219a-db69-76ca-9091-d2df046a50cc",
+    "session_label": "backend",
+    "window_id": "window:01a2219a-db7d-7399-8298-4f87a2e00f64",
+    "window_label": "DB",
+    "block_id": "block:01a2219a-db69-7a48-995e-a72e89b68a9b",
+    "block_label": "Fix database migration",
+    "terminal_title": "Codex"
+  }
+}

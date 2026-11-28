@@ -1,0 +1,37 @@
+{
+  "bark_url": "https://api.day.app/YOUR_BARK_KEY",
+  "enabled": true,
+  "locale": "zh-CN",
+  "timeout_ms": 5000,
+  "retries": 1,
+  "dedup_window_ms": 3000,
+  "rate_limit_ms": 1000,
+  "uuremote": {
+    "enabled": false,
+    "anonymous_device_id": "RAW_ID_FROM_BINDING_CALLBACK",
+    "window_type": 0,
+    "callback": ""
+  },
+  "notification": {
+    "title": "{emoji} {app} · {state_label}",
+    "subtitle": "{session} / {block}",
+    "body": "{message}\nApp: {app_id}\nBlock: {block_short_id}",
+    "group": "rex-{app_id}",
+    "call": "0",
+    "volume": 5
+  },
+  "states": {
+    "done": { "enabled": true },
+    "blocked": { "enabled": true, "notification": { "sound": "alarm" } },
+    "error": { "enabled": true, "notification": { "sound": "alarm", "level": "timeSensitive" } }
+  },
+  "apps": {
+    "claude-code": { "name": "Claude Code", "notification": { "sound": "minuet" } },
+    "codex": {
+      "name": "Codex",
+      "notification": { "sound": "bell" },
+      "states": { "blocked": { "notification": { "sound": "alarm" } } }
+    },
+    "gemini-cli": { "name": "Gemini CLI", "notification": { "sound": "calypso" } }
+  }
+}

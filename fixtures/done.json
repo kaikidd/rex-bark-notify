@@ -1,0 +1,26 @@
+{
+  "event": {
+    "creator_name": "com.superlogical.terminal",
+    "name": "program_status_changed",
+    "session_id": "session:01a2219a-db69-76ca-9091-d2df046a50cb",
+    "block_id": "block:01a2219a-db69-7a48-995e-a72e89b68a9a",
+    "id": "",
+    "reason": "report",
+    "record": {
+      "app": "claude-code",
+      "effective_app": "claude-code",
+      "state": "done",
+      "msg": "Implemented login API and unit tests",
+      "owner": { "name": "claude", "pid": 42100 }
+    }
+  },
+  "context": {
+    "session_id": "session:01a2219a-db69-76ca-9091-d2df046a50cb",
+    "session_label": "backend",
+    "window_id": "window:01a2219a-db7d-7399-8298-4f87a2e00f63",
+    "window_label": "API",
+    "block_id": "block:01a2219a-db69-7a48-995e-a72e89b68a9a",
+    "block_label": "Implement login API",
+    "terminal_title": "Claude Code"
+  }
+}

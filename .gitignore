@@ -1,0 +1,5 @@
+.DS_Store
+bark-notify.json
+config.json
+*.local.json
+*.log

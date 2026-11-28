@@ -29,6 +29,7 @@ M.VARIABLES = {
   terminal_title = true,
   duration = true,
   duration_line = true,
+  screen_excerpt = true,
 }
 
 M.NOTIFICATION_FIELDS = {
@@ -67,6 +68,8 @@ local ROOT_KEYS = {
   min_working_ms = true,
   replace_by_record = true,
   auto_dismiss = true,
+  escalation = true,
+  screen_excerpt = true,
   uuremote = true,
   notification = true,
   states = true,
@@ -204,6 +207,98 @@ local function validate_uuremote(val)
   return remote
 end
 
+local function validate_escalation(val)
+  local allowed = {
+    enabled = true,
+    after_ms = true,
+    states = true,
+    initial_notification = true,
+    notification = true,
+  }
+  check_keys(val, allowed, "escalation")
+
+  local esc = {
+    enabled = false,
+    after_ms = 60000,
+    states = { blocked = true },
+    initial_notification = {
+      level = "timeSensitive",
+      call = "0",
+    },
+    notification = {
+      level = "critical",
+      call = "1",
+      sound = "alarm",
+      volume = 5,
+    },
+  }
+  if val.enabled ~= nil then
+    if type(val.enabled) ~= "boolean" then
+      util.user_error("escalation.enabled must be boolean")
+    end
+    esc.enabled = val.enabled
+  end
+  if val.after_ms ~= nil then
+    check_integer(val.after_ms, 1000, 3600000, "escalation.after_ms")
+    esc.after_ms = val.after_ms
+  end
+  if val.states ~= nil then
+    if type(val.states) ~= "table" or not util.is_array_like(val.states) then
+      util.user_error("escalation.states must be a non-empty array / 必须为非空数组")
+    end
+    local set = {}
+    for _, st in ipairs(val.states) do
+      if type(st) ~= "string" or not M.STATES[st] then
+        util.user_error("escalation.states contains invalid state / 包含无效状态")
+      end
+      set[st] = true
+    end
+    esc.states = set
+  end
+  if val.initial_notification ~= nil then
+    validate_notification(val.initial_notification, "escalation.initial_notification")
+    esc.initial_notification = val.initial_notification
+  end
+  if val.notification ~= nil then
+    validate_notification(val.notification, "escalation.notification")
+    esc.notification = val.notification
+  end
+  return esc
+end
+
+local function validate_screen_excerpt(val)
+  local allowed = {
+    enabled = true,
+    only_when_msg_missing = true,
+    lines = true,
+    max_chars = true,
+    target = true,
+  }
+  check_keys(val, allowed, "screen_excerpt")
+
+  local se = {
+    enabled = false,
+    only_when_msg_missing = true,
+    lines = 3,
+    max_chars = 240,
+    target = "body",
+  }
+  for k, v in pairs(val) do se[k] = v end
+
+  if type(se.enabled) ~= "boolean" then
+    util.user_error("screen_excerpt.enabled must be boolean")
+  end
+  if type(se.only_when_msg_missing) ~= "boolean" then
+    util.user_error("screen_excerpt.only_when_msg_missing must be boolean")
+  end
+  check_integer(se.lines, 1, 10, "screen_excerpt.lines")
+  check_integer(se.max_chars, 40, 1000, "screen_excerpt.max_chars")
+  if se.target ~= "body" and se.target ~= "copy" and se.target ~= "both" then
+    util.user_error("screen_excerpt.target must be body, copy, or both")
+  end
+  return se
+end
+
 function M.normalize(raw, env)
   env = env or {}
   check_keys(raw, ROOT_KEYS, "config")
@@ -245,6 +340,8 @@ function M.normalize(raw, env)
   end
 
   cfg.uuremote = validate_uuremote(cfg.uuremote == nil and {} or cfg.uuremote)
+  cfg.escalation = validate_escalation(cfg.escalation == nil and {} or cfg.escalation)
+  cfg.screen_excerpt = validate_screen_excerpt(cfg.screen_excerpt == nil and {} or cfg.screen_excerpt)
   validate_notification(cfg.notification, "notification")
   validate_states(cfg.states, "states")
   check_object(cfg.apps, "apps")
@@ -320,6 +417,7 @@ function M.default_env()
     BARK_URL = os.getenv("BARK_URL"),
     BARK_DEVICE_KEY = os.getenv("BARK_DEVICE_KEY"),
     REX_BARK_CONFIG = os.getenv("REX_BARK_CONFIG"),
+    REX_BARK_MUTE_FILE = os.getenv("REX_BARK_MUTE_FILE"),
     XDG_CONFIG_HOME = os.getenv("XDG_CONFIG_HOME"),
     HOME = os.getenv("HOME"),
     APPDATA = os.getenv("APPDATA"),

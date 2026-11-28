@@ -10,6 +10,29 @@
   "min_working_ms": 15000,
   "replace_by_record": true,
   "auto_dismiss": true,
+  "escalation": {
+    "enabled": false,
+    "after_ms": 60000,
+    "states": ["blocked"],
+    "initial_notification": {
+      "level": "timeSensitive",
+      "call": "0",
+      "sound": "minuet"
+    },
+    "notification": {
+      "level": "critical",
+      "call": "1",
+      "sound": "alarm",
+      "volume": 5
+    }
+  },
+  "screen_excerpt": {
+    "enabled": false,
+    "only_when_msg_missing": true,
+    "lines": 3,
+    "max_chars": 240,
+    "target": "body"
+  },
   "uuremote": {
     "enabled": false,
     "anonymous_device_id": "RAW_ID_FROM_BINDING_CALLBACK",

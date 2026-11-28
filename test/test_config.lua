@@ -44,6 +44,46 @@ return function(T)
     T.throws(function() config.normalize({ states = { done = { grace_ms = -1 } } }) end, "grace_ms")
   end)
 
+  T.test("config validates escalation and screen_excerpt options", function()
+    local def = config.normalize({})
+    T.eq(def.escalation.enabled, false)
+    T.eq(def.escalation.after_ms, 60000)
+    T.eq(def.escalation.states.blocked, true)
+    T.eq(def.escalation.notification.level, "critical")
+    T.eq(def.escalation.notification.call, "1")
+    T.eq(def.screen_excerpt.enabled, false)
+    T.eq(def.screen_excerpt.only_when_msg_missing, true)
+    T.eq(def.screen_excerpt.lines, 3)
+    T.eq(def.screen_excerpt.max_chars, 240)
+    T.eq(def.screen_excerpt.target, "body")
+
+    local custom = config.normalize({
+      escalation = {
+        enabled = true,
+        after_ms = 30000,
+        states = { "blocked", "error" },
+        initial_notification = { level = "active", call = "0" },
+        notification = { level = "critical", call = "1", sound = "alarm", volume = 6 },
+      },
+      screen_excerpt = {
+        enabled = true,
+        only_when_msg_missing = false,
+        lines = 4,
+        max_chars = 300,
+        target = "both",
+      },
+    })
+    T.eq(custom.escalation.enabled, true)
+    T.eq(custom.escalation.after_ms, 30000)
+    T.eq(custom.escalation.states.error, true)
+    T.eq(custom.screen_excerpt.target, "both")
+
+    T.throws(function() config.normalize({ escalation = { after_ms = 500 } }) end, "after_ms")
+    T.throws(function() config.normalize({ escalation = { states = { "working" } } }) end, "invalid state")
+    T.throws(function() config.normalize({ screen_excerpt = { lines = 11 } }) end, "lines")
+    T.throws(function() config.normalize({ screen_excerpt = { target = "title" } }) end, "target")
+  end)
+
   T.test("config rejects unknown root key without echoing key", function()
     local err = T.throws(function()
       config.normalize({ super_secret_typo = "token123" })

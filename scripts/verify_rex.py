@@ -157,13 +157,14 @@ def main():
 
             # 1. Run pure Lua unit tests directly inside Rex's Lua 5.1 runtime
             ut = run_rex("do", str(REPO / "test" / "run.lua"))
-            print("PASS: Lua unit tests inside Rex Lua 5.1 runtime")
-            assert "0 failed" in ut.stdout, ut.stdout
+            summary = [ln for ln in ut.stdout.splitlines() if ln.startswith("Summary:")]
+            print("PASS: Lua unit tests inside Rex Lua 5.1 runtime:", summary[-1] if summary else ut.stdout.strip())
+            assert "0 failed" in ut.stdout and "37 passed" in ut.stdout, ut.stdout
 
-            # 2. Validate init.lua config check & Command Palette actions
+            # 2. Validate init.lua config check & Command Palette actions (now 6 including bark_mute)
             cc = run_rex("config", "check")
-            assert "actions: 5" in cc.stdout, cc.stdout
-            print("PASS: init.lua loads cleanly with 5 Command Palette actions")
+            assert "actions: 6" in cc.stdout, cc.stdout
+            print("PASS: init.lua loads cleanly with 6 Command Palette actions (including bark_mute)")
 
             # 3. Test CLI cmd=init, cmd=check, cmd=preview, cmd=test, cmd=event
             run_rex("do", str(REPO / "bark-notify.lua"), "cmd=init")
@@ -343,6 +344,93 @@ def main():
             assert pushes[1]["icon"].endswith("/claudecode.png")
             assert "icon" not in pushes[3]
             print("PASS: Live OSC 7501 watcher (short-task filter, grace cancel & fire, Bark id replace + auto-dismiss, duration, child effective_app)")
+
+            # 6. Live Tier-2 integration test:
+            #    - Feature 5: `bark_mute` action (30m -> suppresses event -> resume)
+            #    - Feature 4: Two-stage Gentle -> Critical escalation with real `program_status` check
+            #    - Feature 6: Opt-in `screen_excerpt` via real `com.superlogical.terminal.format` + redaction
+            bark_cfg.write_text(json.dumps({
+                "bark_url": f"http://127.0.0.1:{port}/ok",
+                "locale": "zh-CN",
+                "retries": 0,
+                "timeout_ms": 2000,
+                "grace_ms": 0,
+                "min_working_ms": 0,
+                "rate_limit_ms": 0,
+                "replace_by_record": True,
+                "auto_dismiss": True,
+                "escalation": {
+                    "enabled": True,
+                    "after_ms": 1000,
+                    "states": ["blocked"],
+                    "initial_notification": {"level": "timeSensitive", "call": "0", "sound": "minuet"},
+                    "notification": {"level": "critical", "call": "1", "sound": "alarm", "volume": 5},
+                },
+                "screen_excerpt": {
+                    "enabled": True,
+                    "only_when_msg_missing": True,
+                    "lines": 2,
+                    "max_chars": 200,
+                    "target": "both",
+                },
+            }))
+
+            received.clear()
+            watcher2 = subprocess.Popen(
+                [rex, "--autostart=false", "do", str(REPO / "bark-notify.lua"), "--all"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.5)
+
+            # Mute globally for 30m via `bark_mute` action -> blocked must be suppressed!
+            m1 = json.loads(run_rex("do", "bark_mute", "choice=30m").stdout)
+            assert m1["action"] == "muted_global", m1
+            run_rex("new", "muted-sess", "--json", "--", "/bin/sh", "-c",
+                    r"printf '\033]7501;state=blocked:kind=permission:app=codex:msg=U2hvdWxkIGJlIG11dGVk\033\\'; sleep 0.3")
+            time.sleep(0.5)
+            assert len(received) == 0, f"muted session should not push: {received}"
+
+            # Resume via `bark_mute` action -> live escalation + screen_excerpt!
+            m2 = json.loads(run_rex("do", "bark_mute", "choice=resume").stdout)
+            assert m2["action"] == "resumed", m2
+
+            # Session A: blocked stays > 1.0s => 1st gentle push + 2nd escalated critical push (same id)
+            run_rex("new", "esc-sess", "--json", "--", "/bin/sh", "-c",
+                    r"printf '\033]7501;state=blocked:kind=permission:app=claude-code:msg=U3RpbGwgd2FpdGluZz8=\033\\'; sleep 1.6")
+
+            deadline = time.monotonic() + 6
+            while len([x for x in received if x["payload"].get("delete") != "1"]) < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+            # Session B: error with NO msg -> real terminal.format screen excerpt + secret redaction into body & copy!
+            run_rex("new", "screen-sess", "--json", "--", "/bin/sh", "-c",
+                    r"printf 'Build failed: bad key sk-proj-1234567890abcdefghij\nCheck CI logs\n'; sleep 0.1; printf '\033]7501;state=error:app=codex\033\\'; sleep 0.5")
+
+            deadline = time.monotonic() + 6
+            while len([x for x in received if x["payload"].get("delete") != "1"]) < 3 and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+            watcher2.terminate()
+            _, w2_err = watcher2.communicate(timeout=5)
+
+            t2_pushes = [x["payload"] for x in received if x["payload"].get("delete") != "1"]
+            assert len(t2_pushes) >= 3, f"expected >=3 tier-2 pushes, got {len(t2_pushes)}: {t2_pushes}\nSTDERR:\n{w2_err}"
+
+            # Verify two-stage escalation
+            gentle, escalated = t2_pushes[0], t2_pushes[1]
+            assert gentle["level"] == "timeSensitive" and gentle["call"] == "0" and gentle["sound"] == "minuet", gentle
+            assert escalated["level"] == "critical" and escalated["call"] == "1" and escalated["sound"] == "alarm" and escalated["volume"] == "5", escalated
+            assert gentle["id"] == escalated["id"], "escalation must update same Bark id"
+
+            # Verify live screen excerpt + secret redaction in both body and copy
+            scr_push = t2_pushes[2]
+            assert "[REDACTED]" in scr_push["body"] and "Check CI logs" in scr_push["body"], scr_push
+            assert "sk-proj-1234567890" not in scr_push["body"], scr_push
+            assert "[REDACTED]" in scr_push.get("copy", "") and "sk-proj-1234567890" not in scr_push.get("copy", ""), scr_push
+            print("PASS: Tier-2 live Rex check (bark_mute 30m/resume, Gentle->Critical escalation via program_status, terminal.format screen excerpt + redaction)")
             print("\nREX_VERIFY_PASS")
         finally:
             try:

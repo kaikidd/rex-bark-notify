@@ -183,8 +183,7 @@ function M.send_async(cfg, payload, on_done, opts)
 
   local function run_attempt(attempt)
     local chunks = {}
-    local bytes = 0
-    local overflow = false
+    local st = { bytes = 0, overflow = false }
 
     local handle, start_err = start_fn(argv, {
       detach = true,
@@ -192,10 +191,10 @@ function M.send_async(cfg, payload, on_done, opts)
       timeout = exec_timeout,
       stderr = false,
       stdout = function(data)
-        if overflow then return end
-        bytes = bytes + #data
-        if bytes > MAX_RESPONSE_BYTES + 16 then
-          overflow = true
+        if st.overflow then return end
+        st.bytes = st.bytes + #data
+        if st.bytes > MAX_RESPONSE_BYTES + 16 then
+          st.overflow = true
           if handle and handle.kill then
             pcall(function() handle:kill("SIGTERM") end)
           end
@@ -217,7 +216,7 @@ function M.send_async(cfg, payload, on_done, opts)
         return
       end
       local res = handle:wait()
-      local outcome = M.evaluate_result(res, table.concat(chunks), overflow)
+      local outcome = M.evaluate_result(res, table.concat(chunks), st.overflow)
       if outcome.ok then
         if on_done then on_done({ attempts = attempt + 1 }, nil) end
         return

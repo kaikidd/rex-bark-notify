@@ -30,6 +30,7 @@ local config = require("src.config")
 local message = require("src.message")
 local bark = require("src.bark")
 local watcher = require("src.watcher")
+local mute = require("src.mute")
 
 local HELP = [[
 Rex Bark Notify (OSC 7501) / Rex Bark 通知
@@ -40,15 +41,17 @@ Usage / 用法:
   rex do bark-notify.lua cmd=check                  Validate config, no network / 检查配置（不发请求）
   rex do bark-notify.lua cmd=preview [state=...]    Print notification JSON, no network / 预览通知
   rex do bark-notify.lua cmd=test [state=...]       Send a labeled test notification / 发送测试通知
+  rex do bark-notify.lua cmd=mute choice=...        Mute/resume (30m|1h|block|session|resume|status) / 免打扰控制
   rex do bark-notify.lua cmd=event event=PATH       Process one event JSON fixture / 发送单条示例事件
   rex do bark-notify.lua cmd=help                   Show this help / 显示帮助
 
 Arguments (key=value):
-  cmd=watch|init|check|preview|test|event|help  Command (default: watch)
-  config=PATH                                   Explicit bark-notify.json path
-  state=done|blocked|error                      State for preview/test (default: done)
-  event=PATH                                    Event JSON file for preview/event
-  locale=zh-CN|en                               Locale for init (default: zh-CN)
+  cmd=watch|init|check|preview|test|mute|event|help  Command (default: watch)
+  config=PATH                                        Explicit bark-notify.json path
+  state=done|blocked|error                           State for preview/test (default: done)
+  choice=30m|1h|block|session|resume|status          Choice for mute command (default: status)
+  event=PATH                                         Event JSON file for preview/event
+  locale=zh-CN|en                                    Locale for init (default: zh-CN)
 
 Config defaults to $XDG_CONFIG_HOME/rex/bark-notify.json or ~/.config/rex/bark-notify.json
 (Windows: %AppData%\rex\bark-notify.json), or REX_BARK_CONFIG.
@@ -59,6 +62,7 @@ local ALLOWED_ARGS = {
   cmd = true,
   config = true,
   state = true,
+  choice = true,
   event = true,
   locale = true,
   help = true,
@@ -70,6 +74,7 @@ local VALID_CMDS = {
   check = true,
   preview = true,
   test = true,
+  mute = true,
   event = true,
   help = true,
 }
@@ -118,6 +123,14 @@ local function parse_args(args)
       util.user_error("locale must be zh-CN or en")
     end
   end
+  if args.choice ~= nil then
+    if cmd ~= "mute" then
+      util.user_error("choice is only supported by mute")
+    end
+    if type(args.choice) ~= "string" then
+      util.user_error("choice must be a string")
+    end
+  end
   if cmd == "event" and not args.event then
     util.user_error("event command requires event=PATH")
   end
@@ -125,6 +138,7 @@ local function parse_args(args)
     cmd = cmd,
     config = args.config,
     state = args.state,
+    choice = args.choice,
     event = args.event,
     locale = args.locale,
   }
@@ -199,6 +213,23 @@ local function main()
       notification.variables.state,
       res.attempts
     ))
+    return
+  end
+
+  if opts.cmd == "mute" then
+    local mpath = mute.state_path(opts.config, env)
+    local choice = opts.choice or "status"
+    if choice == "status" then
+      local state = mute.load(mpath)
+      print(util.json_encode(state, { indent = true }))
+      return
+    end
+    local ctx = {
+      session_id = _G.rex and _G.rex.session_id or "",
+      block_id = _G.rex and _G.rex.block_id or "",
+    }
+    local res = mute.apply_choice(mpath, choice, ctx)
+    print(util.json_encode(res, { indent = true }))
     return
   end
 

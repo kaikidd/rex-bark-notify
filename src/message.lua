@@ -143,6 +143,21 @@ function M.build(cfg, ev, context, opts)
 
   local sanitized_msg = util.sanitize_untrusted(record.msg or "")
   local sanitized_title = util.sanitize_untrusted(record.title or "")
+  local screen_excerpt = type(context.screen_excerpt) == "string" and util.trim(context.screen_excerpt) or ""
+
+  local use_excerpt_in_body = screen_excerpt ~= ""
+    and cfg.screen_excerpt
+    and (cfg.screen_excerpt.target == "body" or cfg.screen_excerpt.target == "both")
+  local use_excerpt_in_copy = screen_excerpt ~= ""
+    and cfg.screen_excerpt
+    and (cfg.screen_excerpt.target == "copy" or cfg.screen_excerpt.target == "both")
+
+  local effective_message = sanitized_msg
+  if effective_message == "" then
+    effective_message = use_excerpt_in_body and screen_excerpt or default_msg
+  elseif use_excerpt_in_body and not cfg.screen_excerpt.only_when_msg_missing then
+    effective_message = effective_message .. "\n" .. screen_excerpt
+  end
 
   local progress = ""
   if util.is_integer(record.progress) and record.progress >= 0 and record.progress <= 100 then
@@ -192,7 +207,7 @@ function M.build(cfg, ev, context, opts)
     kind = kind,
     kind_label = kind_label,
     msg = sanitized_msg,
-    message = sanitized_msg ~= "" and sanitized_msg or default_msg,
+    message = effective_message,
     title = sanitized_title,
     record_id = record_id,
     progress = progress,
@@ -207,6 +222,7 @@ function M.build(cfg, ev, context, opts)
     terminal_title = terminal_title,
     duration = duration,
     duration_line = duration_line,
+    screen_excerpt = screen_excerpt,
   }
 
   local remote_url = M.uuremote_url(cfg.uuremote)
@@ -215,12 +231,13 @@ function M.build(cfg, ev, context, opts)
     default_bark_id = util.make_bark_id(block_id, record_id)
   end
 
-  -- 5-layer override precedence:
-  -- 1. Built-in defaults (including default avatar + uuremote URL + Bark collapse/dismiss id)
+  -- 5-layer override precedence (+ optional escalation override layer):
+  -- 1. Built-in defaults (including default avatar + uuremote URL + Bark collapse/dismiss id + optional copy)
   -- 2. Global `notification`
   -- 3. `states.<state>.notification`
   -- 4. `apps.<app_id>.notification`
   -- 5. `apps.<app_id>.states.<state>.notification`
+  -- 6. Optional `opts.extra_notification` (e.g. escalation gentle/critical stage)
   local options = {
     title = "{emoji} {app} · {state_label}",
     subtitle = "{session} / {block}",
@@ -230,11 +247,13 @@ function M.build(cfg, ev, context, opts)
   if default_bark_id and default_bark_id ~= "" then options.id = default_bark_id end
   if defaults and defaults.icon then options.icon = defaults.icon end
   if remote_url then options.url = remote_url end
+  if use_excerpt_in_copy then options.copy = "{screen_excerpt}" end
 
   merge_layer(options, cfg.notification)
   merge_layer(options, state_cfg.notification)
   merge_layer(options, app_cfg.notification)
   merge_layer(options, app_state_cfg.notification)
+  merge_layer(options, opts.extra_notification)
 
   local payload = {}
   for key, val in pairs(options) do

@@ -20,18 +20,18 @@ do
   end
 end
 
-local passed = 0
-local failed = 0
+-- Use a table for counters (immune to Lua VM open-upvalue quirks after pcall errors).
+local stats = { passed = 0, failed = 0 }
 
 local T = {}
 
 function T.test(name, fn)
   local ok, err = pcall(fn)
   if ok then
-    passed = passed + 1
+    stats.passed = stats.passed + 1
     print("PASS: " .. name)
   else
-    failed = failed + 1
+    stats.failed = stats.failed + 1
     io.stderr:write("FAIL: " .. name .. "\n  " .. tostring(err) .. "\n")
   end
 end
@@ -77,14 +77,16 @@ local suites = {
   "test_message",
   "test_watcher",
   "test_bark",
+  "test_mute",
+  "test_screen",
 }
 
 for _, name in ipairs(suites) do
   require(name)(T)
 end
 
-print(string.format("\nSummary: %d passed, %d failed", passed, failed))
-if failed > 0 then
+print(string.format("\nSummary: %d passed, %d failed", stats.passed, stats.failed))
+if stats.failed > 0 then
   if _G.rex and _G.rex.stop then
     _G.rex.stop(1)
   else

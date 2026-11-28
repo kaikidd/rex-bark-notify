@@ -2,12 +2,16 @@
 --   1. In-place Bark updates (`id`) + automatic lock-screen recall (`delete: "1"`)
 --   2. Grace-period anti-disturbance (`grace_ms` via `rex.after`, cancelled if handled at desk)
 --   3. Working duration tracking (`{duration}`) + short-task filter (`min_working_ms`)
---   4. Per-(block_id, record_id) deduplication, rate-limiting, and memory cleanup
+--   4. Two-stage Gentle -> Critical escalation with `program_status` secondary confirmation
+--   5. Live runtime mute / Do-Not-Disturb checks (`src/mute.lua`)
+--   6. Opt-in terminal screen tail capture & secret redaction (`com.superlogical.terminal.format`)
 
 local util = require("src.util")
 local config = require("src.config")
 local message = require("src.message")
 local bark = require("src.bark")
+local mute = require("src.mute")
+local screen = require("src.screen")
 
 local M = {}
 
@@ -78,11 +82,68 @@ function M.resolve_rex_context(ctx)
   return resolved
 end
 
+-- Live Rex `com.superlogical.terminal.program_status` query safe to call from `rex.after` timers.
+function M.query_rex_program_status(session_id, block_id)
+  if not (_G.rex and _G.rex.call) or session_id == "" or block_id == "" then
+    return nil
+  end
+  local res = _G.rex.call(TERMINAL_CREATOR .. ".program_status", {
+    session_id = session_id,
+    block_id = block_id,
+    args = {},
+  })
+  if type(res) == "table" and type(res.records) == "table" then
+    return res.records
+  end
+  return nil
+end
+
+-- Live Rex `com.superlogical.terminal.format` plain-text screen capture.
+function M.capture_rex_screen(session_id, block_id)
+  if not (_G.rex and _G.rex.call) or session_id == "" or block_id == "" then
+    return nil
+  end
+  local res = _G.rex.call(TERMINAL_CREATOR .. ".format", {
+    session_id = session_id,
+    block_id = block_id,
+    args = { format = "text", trim = true },
+  })
+  if type(res) == "table" and type(res.content) == "string" then
+    return res.content
+  end
+  return nil
+end
+
+-- Check whether a list of OSC 7501 records still has `rec_id` in the exact same `state` & `sig`.
+function M.record_matches_still(records, rec_id, expected_state, expected_sig)
+  if type(records) ~= "table" then return false end
+  for _, rec in ipairs(records) do
+    if type(rec) == "table" then
+      local id = util.trim(rec.id or "")
+      if id == rec_id then
+        local st = type(rec.state) == "string" and rec.state:lower() or ""
+        if st == expected_state and make_signature(st, rec) == expected_sig then
+          return true
+        end
+        return false
+      end
+    end
+  end
+  return false
+end
+
 -- Create a stateful OSC 7501 event processor (testable offline without Rex).
 function M.new(opts)
   opts = opts or {}
   local load_cfg = opts.load_config
   local resolve_ctx = opts.resolve_context or M.resolve_rex_context
+  local query_status = opts.query_program_status or M.query_rex_program_status
+  local capture_screen = opts.capture_screen or M.capture_rex_screen
+  local mute_file = opts.mute_file
+  local load_mute = opts.load_mute or function(now_sec)
+    if not mute_file or mute_file == "" then return nil end
+    return mute.load(mute_file, now_sec)
+  end
   local dispatch = opts.dispatch or function(cfg, notification, done)
     bark.send_async(cfg, notification.payload, done)
   end
@@ -111,10 +172,12 @@ function M.new(opts)
   -- Map of `block_id\0record_id` -> {
   --   session_id, block_id, record_id,
   --   working_started_ms, signature, last_notified_ms,
-  --   active_bark_id, pending = { timer, token, signature, state }
+  --   active_bark_id,
+  --   pending = { timer, token, signature, state },
+  --   escalation = { timer, token, signature, state }
   -- }
   local state_map = {}
-  local token_seq = 0
+  local runtime = { token_seq = 0 }
 
   local function get_or_create(key, session_id, block_id, rec_id)
     local entry = state_map[key]
@@ -131,14 +194,26 @@ function M.new(opts)
     return entry
   end
 
-  local function cancel_pending(entry)
-    if not entry or not entry.pending then return false end
-    local timer = entry.pending.timer
-    entry.pending = nil
+  local function cancel_timer_slot(entry, slot)
+    if not entry or not entry[slot] then return false end
+    local timer = entry[slot].timer
+    entry[slot] = nil
     if timer and type(timer.cancel) == "function" then
       pcall(function() timer:cancel() end)
     end
     return true
+  end
+
+  local function cancel_all_timers(entry)
+    local had_pending = cancel_timer_slot(entry, "pending")
+    local had_esc = cancel_timer_slot(entry, "escalation")
+    return had_pending, had_esc
+  end
+
+  local function check_muted(session_id, block_id, now_val)
+    local mstate = load_mute(math.floor(now_val / 1000))
+    if not mstate then return false, nil end
+    return mute.is_muted(mstate, session_id, block_id, math.floor(now_val / 1000))
   end
 
   local function maybe_dismiss(entry, cfg_override)
@@ -184,7 +259,7 @@ function M.new(opts)
       local entry = state_map[key]
       if raw_state == "working" then
         entry = get_or_create(key, session_id, block_id, rec_id)
-        local had_pending = cancel_pending(entry)
+        local had_pending = cancel_all_timers(entry)
         entry.signature = nil
         if entry.working_started_ms == nil then
           entry.working_started_ms = now
@@ -195,7 +270,7 @@ function M.new(opts)
         return false, "working"
       elseif raw_state == "idle" then
         if entry then
-          local had_pending = cancel_pending(entry)
+          local had_pending = cancel_all_timers(entry)
           entry.signature = nil
           entry.working_started_ms = nil
           local dismissed = maybe_dismiss(entry)
@@ -205,7 +280,7 @@ function M.new(opts)
         return false, "idle"
       end
       if entry then
-        cancel_pending(entry)
+        cancel_all_timers(entry)
         entry.signature = nil
       end
       return false, "ignored_state"
@@ -226,7 +301,7 @@ function M.new(opts)
     -- Short-task filter applies only to `done` when we observed `working` start time.
     -- `blocked` and `error` always notify regardless of duration.
     if state == "done" and elapsed_ms ~= nil and cfg.min_working_ms > 0 and elapsed_ms < cfg.min_working_ms then
-      cancel_pending(entry)
+      cancel_all_timers(entry)
       entry.working_started_ms = nil
       entry.signature = nil
       maybe_dismiss(entry, cfg)
@@ -235,13 +310,20 @@ function M.new(opts)
 
     -- Task finished or failed: clear working start so next run starts fresh.
     -- Keep `working_started_ms` across `blocked` so total task duration is preserved.
+    local saved_working_started = entry.working_started_ms
     if state == "done" or state == "error" then
       entry.working_started_ms = nil
     end
 
     if not cfg.enabled then
-      cancel_pending(entry)
+      cancel_all_timers(entry)
       return false, "disabled"
+    end
+
+    local muted, mute_reason = check_muted(session_id, block_id, now)
+    if muted then
+      cancel_all_timers(entry)
+      return false, "muted_" .. tostring(mute_reason)
     end
 
     local sig = make_signature(state, record)
@@ -257,26 +339,130 @@ function M.new(opts)
       return false, "pending_same"
     end
 
+    -- A new state/message replaces any old pending or escalation timer for this record.
+    cancel_all_timers(entry)
+
     -- Resolve context immediately while `ctx` is scoped to the event's session.
     local resolved_ctx = resolve_ctx(ctx, ev) or { session_id = session_id, block_id = block_id }
     if elapsed_ms ~= nil then
       resolved_ctx.duration_ms = elapsed_ms
     end
 
-    local ok_build, notification = pcall(message.build, cfg, ev, resolved_ctx)
+    -- Opt-in terminal screen tail capture + secret redaction when msg is missing (or always).
+    if cfg.screen_excerpt and cfg.screen_excerpt.enabled then
+      local has_msg = util.sanitize_untrusted(record.msg or "") ~= ""
+      if (not cfg.screen_excerpt.only_when_msg_missing) or (not has_msg) then
+        local ok_cap, raw_screen = pcall(capture_screen, session_id, block_id)
+        if ok_cap and type(raw_screen) == "string" and raw_screen ~= "" then
+          local excerpt = screen.extract_tail(raw_screen, cfg.screen_excerpt.lines, cfg.screen_excerpt.max_chars)
+          if excerpt ~= "" then
+            resolved_ctx.screen_excerpt = excerpt
+          end
+        end
+      end
+    end
+
+    local will_escalate = cfg.escalation and cfg.escalation.enabled and cfg.escalation.states[state] and after_fn ~= nil
+    local build_opts = {}
+    if will_escalate and cfg.escalation.initial_notification then
+      build_opts.extra_notification = cfg.escalation.initial_notification
+    end
+
+    local ok_build, notification = pcall(message.build, cfg, ev, resolved_ctx, build_opts)
     if not ok_build then
       log_fn("error", "rex-bark-notify: " .. util.format_error(notification))
       return false, "build_error"
     end
     if not notification then
-      cancel_pending(entry)
       return false, "filtered"
     end
 
     local state_cfg = cfg.states and cfg.states[state]
     local effective_grace_ms = (state_cfg and state_cfg.grace_ms ~= nil) and state_cfg.grace_ms or cfg.grace_ms
 
+    local function schedule_escalation(esc_cfg)
+      if not (esc_cfg.escalation and esc_cfg.escalation.enabled and esc_cfg.escalation.states[state] and after_fn) then
+        return
+      end
+      cancel_timer_slot(entry, "escalation")
+      runtime.token_seq = runtime.token_seq + 1
+      local esc_token = runtime.token_seq
+
+      local timer = after_fn(esc_cfg.escalation.after_ms / 1000, function()
+        if state_map[key] ~= entry or not entry.escalation or entry.escalation.token ~= esc_token then
+          return
+        end
+        entry.escalation = nil
+
+        local ok_latest, latest_cfg = pcall(load_cfg)
+        if not ok_latest then
+          log_fn("error", "rex-bark-notify: " .. util.format_error(latest_cfg))
+          return
+        end
+        if not latest_cfg.enabled or not (latest_cfg.escalation and latest_cfg.escalation.enabled) then
+          return
+        end
+
+        local esc_now = now_ms()
+        if check_muted(session_id, block_id, esc_now) then
+          return
+        end
+
+        -- Secondary confirmation via Rex `program_status`: abort if already resolved or changed.
+        local ok_q, records = pcall(query_status, session_id, block_id)
+        if not ok_q or not M.record_matches_still(records, rec_id, state, sig) then
+          return
+        end
+
+        -- Update duration to reflect full elapsed time up to escalation.
+        local esc_ctx = {}
+        for k, v in pairs(resolved_ctx) do esc_ctx[k] = v end
+        if saved_working_started ~= nil then
+          esc_ctx.duration_ms = math.max(0, esc_now - saved_working_started)
+        end
+
+        local ok_eb, esc_notif = pcall(message.build, latest_cfg, ev, esc_ctx, {
+          extra_notification = latest_cfg.escalation.notification,
+        })
+        if not ok_eb or not esc_notif then
+          if not ok_eb then
+            log_fn("error", "rex-bark-notify: " .. util.format_error(esc_notif))
+          end
+          return
+        end
+
+        entry.last_notified_ms = esc_now
+        if esc_notif.bark_id and esc_notif.bark_id ~= "" then
+          entry.active_bark_id = esc_notif.bark_id
+        end
+
+        dispatch(latest_cfg, esc_notif, function(result, err)
+          if err then
+            log_fn("error", "rex-bark-notify: escalation failed: " .. tostring(err))
+          else
+            local attempts = result and result.attempts or 1
+            log_fn("info", string.format(
+              "rex-bark-notify: escalated (%s; app=%s; attempts=%d)",
+              esc_notif.variables.state,
+              esc_notif.variables.app_id,
+              attempts
+            ))
+          end
+        end)
+      end)
+
+      entry.escalation = {
+        timer = timer,
+        token = esc_token,
+        signature = sig,
+        state = state,
+      }
+    end
+
     local function do_dispatch(dispatch_cfg, dispatch_now)
+      if check_muted(session_id, block_id, dispatch_now) then
+        return false, "muted"
+      end
       if entry.last_notified_ms ~= nil and dispatch_cfg.rate_limit_ms > 0
         and (dispatch_now - entry.last_notified_ms) < dispatch_cfg.rate_limit_ms
       then
@@ -302,13 +488,14 @@ function M.new(opts)
           ))
         end
       end)
+
+      schedule_escalation(dispatch_cfg)
       return true, "dispatched"
     end
 
     if effective_grace_ms > 0 and after_fn then
-      cancel_pending(entry)
-      token_seq = token_seq + 1
-      local my_token = token_seq
+      runtime.token_seq = runtime.token_seq + 1
+      local my_token = runtime.token_seq
 
       local timer = after_fn(effective_grace_ms / 1000, function()
         if state_map[key] ~= entry or not entry.pending or entry.pending.token ~= my_token then
@@ -333,14 +520,13 @@ function M.new(opts)
       return true, "scheduled"
     end
 
-    cancel_pending(entry)
     return do_dispatch(cfg, now)
   end
 
   local function cleanup_entry(key)
     local entry = state_map[key]
     if not entry then return end
-    cancel_pending(entry)
+    cancel_all_timers(entry)
     maybe_dismiss(entry)
     state_map[key] = nil
   end
@@ -413,7 +599,10 @@ function M.attach(opts)
     load_config = function()
       return config.load(file, env)
     end,
+    mute_file = opts.mute_file or mute.state_path(file, env),
     resolve_context = opts.resolve_context,
+    query_program_status = opts.query_program_status,
+    capture_screen = opts.capture_screen,
     dispatch = opts.dispatch,
     dismiss = opts.dismiss,
     log = opts.log,
@@ -436,12 +625,14 @@ function M.attach(opts)
   end)
 
   rex.log("info", string.format(
-    "rex-bark-notify: watching OSC 7501 (locale=%s; enabled=%s; grace_ms=%d; min_working_ms=%d; auto_dismiss=%s)",
+    "rex-bark-notify: watching OSC 7501 (locale=%s; enabled=%s; grace_ms=%d; min_working_ms=%d; auto_dismiss=%s; escalation=%s; screen_excerpt=%s)",
     initial_cfg.locale,
     tostring(initial_cfg.enabled),
     initial_cfg.grace_ms,
     initial_cfg.min_working_ms,
-    tostring(initial_cfg.auto_dismiss)
+    tostring(initial_cfg.auto_dismiss),
+    tostring(initial_cfg.escalation.enabled),
+    tostring(initial_cfg.screen_excerpt.enabled)
   ))
   return watcher
 end

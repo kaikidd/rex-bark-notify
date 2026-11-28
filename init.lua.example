@@ -9,5 +9,7 @@ local bark_notify_dir = os.getenv("HOME") .. "/rex-bark-notify"
 package.path = bark_notify_dir .. "/?.lua;" .. package.path
 
 require("src.actions").register()
+-- Optional: bind a keyboard shortcut to the Do Not Disturb picker (`rex.ui.pick`):
+rex.bind("cmd+shift+m", "bark_mute")
 -- Optional: pass an explicit config path:
 -- require("src.actions").register({ config = "/custom/path/bark-notify.json" })

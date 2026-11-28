@@ -429,4 +429,229 @@ return function(T)
     T.eq(dismissed[1], id_slash)
     T.truthy(dismissed[1] ~= id_under)
   end)
+
+  T.test("Feature 4: two-stage Gentle -> Critical escalation with program_status confirmation", function()
+    local clock = 300000
+    local sent = {}
+    local dismissed = {}
+    local after, flush_all = make_fake_scheduler()
+    local live_records = {}
+
+    local cfg = config.normalize({
+      bark_url = "https://api.day.app/realkey",
+      grace_ms = 0,
+      min_working_ms = 0,
+      rate_limit_ms = 0,
+      notification = { level = "critical", call = "1", sound = "alarm", volume = 5 },
+      escalation = {
+        enabled = true,
+        after_ms = 60000,
+        states = { "blocked" },
+        initial_notification = { level = "timeSensitive", call = "0", sound = "minuet" },
+        notification = { level = "critical", call = "1", sound = "alarm", volume = 6 },
+      },
+    })
+
+    local w = watcher.new({
+      load_config = function() return cfg end,
+      now_ms = function() return clock end,
+      after = after,
+      query_program_status = function() return live_records end,
+      resolve_context = function(ctx)
+        return { session_id = ctx.session_id, session_label = "proj", block_id = ctx.block_id, block_label = "Claude" }
+      end,
+      dispatch = function(_, n, done)
+        sent[#sent + 1] = n
+        done({ attempts = 1 }, nil)
+      end,
+      dismiss = function(_, id, done)
+        dismissed[#dismissed + 1] = id
+        done({ attempts = 1 }, nil)
+      end,
+      log = function() end,
+    })
+
+    local ctx = { session_id = "session:s1", block_id = "block:01a20000-0000-7000-8000-000000111111" }
+
+    -- 1. First blocked sends GENTLE notification (overrides global critical/call=1)
+    live_records = {
+      { id = "", effective_app = "claude-code", state = "blocked", kind = "permission", msg = "Approve deploy?" },
+    }
+    w.handle_status_changed(ctx, {
+      name = "program_status_changed",
+      id = "",
+      record = live_records[1],
+    })
+    T.eq(#sent, 1)
+    T.eq(sent[1].payload.level, "timeSensitive")
+    T.eq(sent[1].payload.call, "0")
+    T.eq(sent[1].payload.sound, "minuet")
+
+    -- 2. After 60s, live_records still shows same blocked => ESCALATES to critical + alarm with same Bark id!
+    clock = clock + 60000
+    flush_all()
+    T.eq(#sent, 2)
+    T.eq(sent[2].payload.level, "critical")
+    T.eq(sent[2].payload.call, "1")
+    T.eq(sent[2].payload.sound, "alarm")
+    T.eq(sent[2].payload.volume, "6")
+    T.eq(sent[2].bark_id, sent[1].bark_id, "escalated push updates in place via same Bark id")
+
+    -- 3. New blocked where live_records has already changed before timer fires => escalation aborts!
+    clock = clock + 5000
+    w.handle_status_changed(ctx, { name = "program_status_changed", id = "", record = { effective_app = "claude-code", state = "working" } })
+    T.eq(#dismissed, 1)
+    clock = clock + 5000
+    w.handle_status_changed(ctx, {
+      name = "program_status_changed",
+      id = "",
+      record = { effective_app = "claude-code", state = "blocked", kind = "question", msg = "Continue?" },
+    })
+    T.eq(#sent, 3)
+    -- Simulate terminal already moved on without event arriving yet
+    live_records = { { id = "", effective_app = "claude-code", state = "working" } }
+    clock = clock + 60000
+    flush_all()
+    T.eq(#sent, 3, "secondary confirmation abort must prevent false escalation")
+  end)
+
+  T.test("Feature 5 & 6: live mute suppresses notifications and screen_excerpt captures + redacts when msg missing", function()
+    local clock = 400000
+    local sent = {}
+    local capture_calls = 0
+    local current_mute = nil
+
+    local cfg = config.normalize({
+      bark_url = "https://api.day.app/realkey",
+      grace_ms = 0,
+      min_working_ms = 0,
+      rate_limit_ms = 0,
+      screen_excerpt = {
+        enabled = true,
+        only_when_msg_missing = true,
+        lines = 2,
+        max_chars = 200,
+        target = "both",
+      },
+    })
+
+    local w = watcher.new({
+      load_config = function() return cfg end,
+      load_mute = function() return current_mute end,
+      now_ms = function() return clock end,
+      capture_screen = function()
+        capture_calls = capture_calls + 1
+        return "line0\nFATAL: auth failed for sk-proj-1234567890abcdefghij\nRetry with new key\n$"
+      end,
+      resolve_context = function(ctx)
+        return { session_id = ctx.session_id, session_label = "api", block_id = ctx.block_id, block_label = "Build" }
+      end,
+      dispatch = function(_, n, done)
+        sent[#sent + 1] = n
+        done({ attempts = 1 }, nil)
+      end,
+      dismiss = function(_, _, done) done({ attempts = 1 }, nil) end,
+      log = function() end,
+    })
+
+    local ctx = { session_id = "session:s1", block_id = "block:01a20000-0000-7000-8000-000000222222" }
+
+    -- Muted block is skipped
+    current_mute = { blocks = { [ctx.block_id] = true }, sessions = {} }
+    local ok, reason = w.handle_status_changed(ctx, {
+      name = "program_status_changed",
+      id = "",
+      record = { effective_app = "codex", state = "error" },
+    })
+    T.eq(ok, false)
+    T.eq(reason, "muted_block")
+    T.eq(#sent, 0)
+    T.eq(capture_calls, 0)
+
+    -- Unmuted + missing msg -> captures screen, redacts token, fills both body and copy!
+    current_mute = nil
+    ok, reason = w.handle_status_changed(ctx, {
+      name = "program_status_changed",
+      id = "",
+      record = { effective_app = "codex", state = "error" },
+    })
+    T.eq(ok, true)
+    T.eq(capture_calls, 1)
+    T.match(sent[1].payload.body, "FATAL: auth failed for %[REDACTED%]")
+    T.match(sent[1].payload.body, "Retry with new key")
+    T.falsy(sent[1].payload.body:find("sk-proj-1234567890", 1, true))
+    T.eq(sent[1].payload.copy, "FATAL: auth failed for [REDACTED]\nRetry with new key")
+
+    -- When record.msg IS present and only_when_msg_missing=true -> does NOT call capture_screen
+    clock = clock + 5000
+    ok, reason = w.handle_status_changed(ctx, {
+      name = "program_status_changed",
+      id = "",
+      record = { effective_app = "codex", state = "done", msg = "Explicit message" },
+    })
+    T.eq(ok, true)
+    T.eq(capture_calls, 1, "must not capture screen when msg is already present")
+    T.eq(sent[2].payload.copy, nil)
+  end)
+
+  T.test("regression: screen_excerpt target=both redacts JSON keys and spaced/escaped quoted passwords in body and copy", function()
+    local clock = 450000
+    local sent = {}
+    local cfg = config.normalize({
+      bark_url = "https://api.day.app/realkey",
+      grace_ms = 0,
+      min_working_ms = 0,
+      rate_limit_ms = 0,
+      screen_excerpt = {
+        enabled = true,
+        only_when_msg_missing = true,
+        lines = 3,
+        max_chars = 240,
+        target = "both",
+      },
+    })
+
+    local w = watcher.new({
+      load_config = function() return cfg end,
+      now_ms = function() return clock end,
+      capture_screen = function()
+        return table.concat({
+          [=[{"user":"alice","password":"example \"quoted\" secret"}]=],
+          [=[{"api_key": "fake-generic-credential"}]=],
+          [=[DB_PASSWORD="example demo value"]=],
+        }, "\n")
+      end,
+      resolve_context = function(ctx)
+        return { session_id = ctx.session_id, session_label = "api", block_id = ctx.block_id, block_label = "Deploy" }
+      end,
+      dispatch = function(_, n, done)
+        sent[#sent + 1] = n
+        done({ attempts = 1 }, nil)
+      end,
+      dismiss = function(_, _, done) done({ attempts = 1 }, nil) end,
+      log = function() end,
+    })
+
+    local ctx = { session_id = "session:s1", block_id = "block:01a20000-0000-7000-8000-000000333333" }
+    local ok = w.handle_status_changed(ctx, {
+      name = "program_status_changed",
+      id = "",
+      record = { effective_app = "codex", state = "error" },
+    })
+    T.eq(ok, true)
+    T.eq(#sent, 1)
+
+    local body = sent[1].payload.body
+    local copy = sent[1].payload.copy
+    for _, field_val in ipairs({ body, copy }) do
+      T.truthy(field_val and field_val ~= "")
+      for _, leaked in ipairs({ "example", "quoted", "secret", "fake-generic-credential", "demo", "value" }) do
+        T.falsy(field_val:find(leaked, 1, true), "leaked fragment '" .. leaked .. "' in: " .. field_val)
+      end
+      T.truthy(field_val:find([=["user":"alice"]=], 1, true), "non-sensitive field preserved")
+      T.truthy(field_val:find([=["password":"[REDACTED]"]=], 1, true), "JSON password redacted")
+      T.truthy(field_val:find([=["api_key": "[REDACTED]"]=], 1, true), "JSON api_key redacted")
+      T.truthy(field_val:find([=[DB_PASSWORD="[REDACTED]"]=], 1, true), "spaced DB_PASSWORD redacted")
+    end
+  end)
 end

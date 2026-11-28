@@ -110,7 +110,11 @@ rex do bark_preview state=blocked
 rex do bark_test_done
 rex do bark_test_blocked
 rex do bark_test_error
+rex do bark_mute            # 弹出 rex.ui.pick 免打扰选择菜单
+rex do bark_mute choice=30m # 或直接 CLI 静音 30m / 1h / block / session / resume
 ```
+
+也可在 `init.lua` 中为免打扰菜单绑定快捷键（例如 `rex.bind("cmd+shift+m", "bark_mute")`）。
 
 ## OSC 7501 协议支持特性
 
@@ -130,6 +134,14 @@ rex do bark_test_error
 - **任务耗时统计与短任务过滤**：
   - 自动记录每个 `(block_id, record_id)` 从首次 `working` 到结束的耗时（优先使用 Rex 事件自带微秒级 `record.updated_at`），提供 `{duration}` / `{duration_line}` 模板变量（如 `耗时: 4分18秒`）。
   - 默认 `min_working_ms: 15000`（15 秒）：运行不足 15 秒的 `done` 自动跳过不扰民；`blocked` 与 `error` 不受此限制照常提醒。
+- **两段式分级催促（Gentle → Critical Escalation）**（按需开启）：
+  - 设置 `"escalation": { "enabled": true }` 后，首次进入 `blocked` 先发送温和通知（默认 `timeSensitive` + `call: "0"`），不吓人。
+  - 默认 60 秒后（`after_ms: 60000`）主动调用 `com.superlogical.terminal.program_status` 二次核实：若该记录仍卡在同一个 `blocked` 状态且未静音，则在同一 Bark `id` 上原地升级为 `critical` + `call: "1"` + `alarm` 强提醒。
+- **一键免打扰（`rex.ui.pick` 原生菜单 + 状态文件联动）**：
+  - 通过命令面板 `bark_mute`（可绑快捷键 `cmd+shift+m`）弹出原生列表：静音 30 分钟 / 静音 1 小时 / 静音或取消静音当前窗格 / 静音或取消静音当前会话 / 立即恢复。
+  - 状态原子写入 `~/.config/rex/bark-notify-mute.json`（可用 `REX_BARK_MUTE_FILE` 覆盖），watcher 实时生效、到点自动恢复；也支持 CLI `rex do bark-notify.lua cmd=mute choice=30m|1h|resume|status`。
+- **缺失 `msg` 时自动抓拍终端末行 + 脱敏（`com.superlogical.terminal.format`）**（默认关闭，按需开启）：
+  - 设置 `"screen_excerpt": { "enabled": true }` 后，当程序上报状态未附带 `record.msg` 时，自动读取终端最后 N 行有效输出（过滤空行/分隔线/裸提示符），内置脱敏常见 API Key、Token、JWT、URL 凭据与密码字段，填入正文和/或 Bark `copy` 字段（长按通知一键复制）。
 - **安全与隐私**：
   - 通过 `curl -q --config -` 从 `stdin` 传入 URL、Headers 和 JSON Body，**Bark 密钥和通知内容绝不出现在进程参数（`ps`）中**。
   - 禁用 `~/.curlrc` 与自动重定向，限制响应体 ≤ 64 KiB，错误日志脱敏不回显 URL 或密钥。
@@ -165,6 +177,8 @@ rex do bark_test_error
 | `min_working_ms` | `15000` | 短任务过滤阈值毫秒数（整数，0–3600000，设 `0` 关闭）；仅过滤短耗时 `done`，不影响 `blocked`/`error`。 |
 | `replace_by_record` | `true` | 是否按 `(block_id, record_id)` 自动生成 Bark `id` 以原地覆盖更新通知。 |
 | `auto_dismiss` | `true` | 当终端恢复 `working`/`idle`、状态清除或窗格关闭时，自动发 `delete: "1"` 撤回已推送的锁屏通知。 |
+| `escalation` | 关闭 | 两段式催促：`enabled`、`after_ms`（默认 `60000`）、`states`（默认 `["blocked"]`）、`initial_notification`、`notification`。 |
+| `screen_excerpt` | 关闭 | 终端末行抓拍与脱敏：`enabled`、`only_when_msg_missing`（默认 `true`）、`lines`（1–10，默认 `3`）、`max_chars`（40–1000，默认 `240`）、`target`（`body`/`copy`/`both`）。 |
 | `uuremote` | 关闭 | UU 远程一键跳转：`enabled`、`anonymous_device_id`、`window_type`（0 全屏 / 1 画中画）、可选 `callback`。 |
 | `notification` | 内置模板 | 全局 Bark 字段与通知模板。 |
 | `states` | 三态全开 | `done`、`blocked`、`error` 独立开关与 `notification` 覆盖。 |
@@ -204,6 +218,7 @@ rex do bark_test_error
 | `{block_id}` / `{block_short_id}` | 完整 Block ID 与末尾 6 位短 ID（如 `…b68a9a`） |
 | `{block_label}` / `{terminal_title}` | 原始 Block 标签与终端标题 |
 | `{duration}` / `{duration_line}` | 任务耗时（如 `4分18秒`）与带换行的 `耗时: 4分18秒`（未知时为空，不留空行） |
+| `{screen_excerpt}` | 开启 `screen_excerpt` 时抓拍并脱敏后的终端末行文本（未启用或未抓拍时为空） |
 
 模板单次替换，防止二次展开；`title`/`subtitle`/`group` 限制 240 字节、`body` 限制 1600 字节（UTF-8 字符安全截断），总 JSON 不超过 3000 字节。
 

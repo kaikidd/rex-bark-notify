@@ -121,6 +121,15 @@ rex do bark_test_error
   - `auth` → `需要认证` / `Auth required`
 - **真实上下文消息**：优先展示程序上报的 `record.msg`（已清理控制字符与 Unicode 双向覆盖符）；缺失时自动回退为双语默认文案。
 - **多子记录与 `effective_app` 继承**：支持同一个终端内多个子 `id`（如 `worker/1`、`deploy/eu-west`）独立去重与限流，并直接使用 Rex 计算好的 `effective_app`。
+- **锁屏自动已读撤回 + 原地更新（Bark `id` + `delete`）**：
+  - 默认按 `(block_id, record_id)` 生成稳定且 ≤ 64 字节的 Bark `id`（`replace_by_record: true`），同一窗格从 `blocked → done` 原地刷新手机通知，不再叠加刷屏。
+  - 当你在电脑上处理完审批、状态回到 `working`/`idle`，或记录被清除 / 窗格关闭时，自动发送 `{ id, delete: "1" }` 撤回锁屏通知（`auto_dismiss: true`；iOS 端需在系统设置中为 Bark 开启「后台 App 刷新」）。
+- **宽限期防打扰（Grace Period）**：
+  - 默认 `grace_ms: 8000`（8 秒，支持按 `states.<state>.grace_ms` 单独配置，如 `error` 设为 `0` 立即推送）。
+  - 收到 `done`/`blocked` 先用 Rex 原生 `rex.after` 挂起倒计时；若宽限期内你在电脑上响应（回到 `working`/`idle` 或记录清除），直接取消推送，**手机零打扰**；超时未处理才正式推给手机。
+- **任务耗时统计与短任务过滤**：
+  - 自动记录每个 `(block_id, record_id)` 从首次 `working` 到结束的耗时（优先使用 Rex 事件自带微秒级 `record.updated_at`），提供 `{duration}` / `{duration_line}` 模板变量（如 `耗时: 4分18秒`）。
+  - 默认 `min_working_ms: 15000`（15 秒）：运行不足 15 秒的 `done` 自动跳过不扰民；`blocked` 与 `error` 不受此限制照常提醒。
 - **安全与隐私**：
   - 通过 `curl -q --config -` 从 `stdin` 传入 URL、Headers 和 JSON Body，**Bark 密钥和通知内容绝不出现在进程参数（`ps`）中**。
   - 禁用 `~/.curlrc` 与自动重定向，限制响应体 ≤ 64 KiB，错误日志脱敏不回显 URL 或密钥。
@@ -152,6 +161,10 @@ rex do bark_test_error
 | `retries` | `1` | 临时错误（网络/超时/429/5xx）重试次数（整数，0–2，退避 250ms/500ms）。 |
 | `dedup_window_ms` | `3000` | 同一 `(block_id, record_id)` 相同内容去重窗口（整数，0–60000）。 |
 | `rate_limit_ms` | `1000` | 同一 `(block_id, record_id)` 最小通知间隔（整数，0–60000），防止刷屏。 |
+| `grace_ms` | `8000` | 离开电脑才响的宽限期毫秒数（整数，0–300000，设 `0` 关闭）；可在 `states.<state>.grace_ms` 单独覆盖。 |
+| `min_working_ms` | `15000` | 短任务过滤阈值毫秒数（整数，0–3600000，设 `0` 关闭）；仅过滤短耗时 `done`，不影响 `blocked`/`error`。 |
+| `replace_by_record` | `true` | 是否按 `(block_id, record_id)` 自动生成 Bark `id` 以原地覆盖更新通知。 |
+| `auto_dismiss` | `true` | 当终端恢复 `working`/`idle`、状态清除或窗格关闭时，自动发 `delete: "1"` 撤回已推送的锁屏通知。 |
 | `uuremote` | 关闭 | UU 远程一键跳转：`enabled`、`anonymous_device_id`、`window_type`（0 全屏 / 1 画中画）、可选 `callback`。 |
 | `notification` | 内置模板 | 全局 Bark 字段与通知模板。 |
 | `states` | 三态全开 | `done`、`blocked`、`error` 独立开关与 `notification` 覆盖。 |
@@ -161,7 +174,7 @@ rex do bark_test_error
 
 ### 通知字段与覆盖优先级
 
-支持全部常用 Bark 字段：`title`、`subtitle`、`body`、`group`、`sound`、`icon`、`url`、`level`（`active`/`passive`/`timeSensitive`/`critical`）、`call`（`0`/`1`/`"0"`/`"1"`，发送时自动转字符串）、`volume`（`0`–`10` 数字，发送时自动转字符串）、`badge`（`0`–`99999`）、`isArchive`（`0`/`1`）、`copy`。
+支持全部常用 Bark 字段：`id`、`title`、`subtitle`、`body`、`group`、`sound`、`icon`、`url`、`level`（`active`/`passive`/`timeSensitive`/`critical`）、`call`（`0`/`1`/`"0"`/`"1"`，发送时自动转字符串）、`volume`（`0`–`10` 数字，发送时自动转字符串）、`badge`（`0`–`99999`）、`isArchive`（`0`/`1`）、`copy`。
 
 5 层覆盖顺序（后者覆盖前者）：
 
@@ -190,6 +203,7 @@ rex do bark_test_error
 | `{block}` | `record.title` → 自定义 Block 标签 → 终端标题 → 默认标签 → 短 ID |
 | `{block_id}` / `{block_short_id}` | 完整 Block ID 与末尾 6 位短 ID（如 `…b68a9a`） |
 | `{block_label}` / `{terminal_title}` | 原始 Block 标签与终端标题 |
+| `{duration}` / `{duration_line}` | 任务耗时（如 `4分18秒`）与带换行的 `耗时: 4分18秒`（未知时为空，不留空行） |
 
 模板单次替换，防止二次展开；`title`/`subtitle`/`group` 限制 240 字节、`body` 限制 1600 字节（UTF-8 字符安全截断），总 JSON 不超过 3000 字节。
 

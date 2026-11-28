@@ -38,7 +38,7 @@ local function run_test(config_file, state)
   local file = config.config_path(config_file)
   local cfg = config.load(file)
   local ev, ctx = message.sample_event(state)
-  local notification = message.build(cfg, ev, ctx, { force = true })
+  local notification = message.build(cfg, ev, ctx, { force = true, no_id = true })
   notification.payload.title = "[TEST / 测试] " .. (notification.payload.title or "Rex Bark")
   local res = bark.send_sync(cfg, notification.payload)
   return {

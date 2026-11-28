@@ -237,4 +237,28 @@ function M.send_async(cfg, payload, on_done, opts)
   run_attempt(0)
 end
 
+-- Recall / dismiss an existing Bark notification by its `id` (`delete = "1"`).
+function M.dismiss_payload(bark_id)
+  if type(bark_id) ~= "string" or util.trim(bark_id) == "" then
+    return nil
+  end
+  return {
+    id = util.trim(bark_id),
+    delete = "1",
+  }
+end
+
+function M.dismiss_async(cfg, bark_id, on_done, opts)
+  local payload = M.dismiss_payload(bark_id)
+  if not payload then
+    if on_done then on_done(nil, nil) end
+    return
+  end
+  local dismiss_cfg = {}
+  for k, v in pairs(cfg) do dismiss_cfg[k] = v end
+  -- Best-effort silent recall: cap retries at 1 to stay lightweight.
+  dismiss_cfg.retries = math.min(cfg.retries or 0, 1)
+  return M.send_async(dismiss_cfg, payload, on_done, opts)
+end
+
 return M

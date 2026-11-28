@@ -191,7 +191,7 @@ local function main()
   if opts.cmd == "test" then
     local cfg = config.load(file, env)
     local ev, ctx = message.sample_event(opts.state or "done")
-    local notification = message.build(cfg, ev, ctx, { force = true })
+    local notification = message.build(cfg, ev, ctx, { force = true, no_id = true })
     notification.payload.title = "[TEST / 测试] " .. (notification.payload.title or "Rex Bark")
     local res = bark.send_sync(cfg, notification.payload)
     print(string.format(

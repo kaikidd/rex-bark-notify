@@ -172,14 +172,21 @@ def main():
             assert mode == "0o600", f"expected 0600, got {mode}"
             print("PASS: cmd=init creates 0600 config")
 
-            # Overwrite with real mock endpoint + uuremote + zh-CN
+            # Overwrite with real mock endpoint + uuremote + zh-CN + Tier-1 features
             bark_cfg.write_text(json.dumps({
                 "bark_url": f"http://127.0.0.1:{port}/ok",
                 "locale": "zh-CN",
                 "retries": 1,
                 "timeout_ms": 2000,
                 "dedup_window_ms": 5000,
-                "rate_limit_ms": 200,
+                "rate_limit_ms": 100,
+                "grace_ms": 350,
+                "min_working_ms": 800,
+                "replace_by_record": True,
+                "auto_dismiss": True,
+                "states": {
+                    "error": {"enabled": True, "grace_ms": 0},
+                },
                 "uuremote": {
                     "enabled": True,
                     "anonymous_device_id": "opaque+/=",
@@ -241,7 +248,14 @@ def main():
             assert r_to.returncode == 1 and "timed out" in r_to.stderr.lower(), r_to.stderr
             print("PASS: curl enforces timeout")
 
-            # 5. Live OSC 7501 watcher end-to-end test
+            # 5. Live OSC 7501 watcher end-to-end test covering all 3 Tier-1 features:
+            #    - Short task (< min_working_ms 800ms) skipped
+            #    - Grace period cancellation (blocked -> working within 350ms => 0 push)
+            #    - Grace period delivery (blocked > 350ms => delivered with stable Bark id)
+            #    - Auto-dismiss (blocked -> working => sends {id, delete: "1"})
+            #    - Child record isolation + effective_app inheritance
+            #    - Long task (>= 800ms) => delivered with duration and same Bark id
+            #    - Error (states.error.grace_ms = 0) => immediate delivery
             received.clear()
             watcher_proc = subprocess.Popen(
                 [rex, "--autostart=false", "do", str(REPO / "bark-notify.lua"), "--all"],
@@ -254,36 +268,54 @@ def main():
 
             sh_cmd = (
                 r"printf '\033]0;Agent Terminal\007';"
-                r"printf '\033]7501;state=working:app=claude-code:msg=V29ya2luZw==\033\\';"
-                r"sleep 0.25;"
-                r"printf '\033]7501;state=blocked:kind=permission:app=claude-code:msg=QXBwcm92ZSBkZXBsb3k/\033\\';"
+                # A. Short task (0.2s < 0.8s min_working_ms): should be skipped!
+                r"printf '\033]7501;state=working:app=claude-code:msg=U2hvcnQ=\033\\';"
+                r"sleep 0.2;"
+                r"printf '\033]7501;state=done:app=claude-code:msg=U2hvcnQgZG9uZQ==\033\\';"
+                r"sleep 0.5;"
+                # B. Grace period cancellation: blocked -> working in 0.1s (< 0.35s grace_ms) -> 0 push!
+                r"printf '\033]7501;state=working:app=claude-code:msg=U3RhcnQ=\033\\';"
                 r"sleep 0.1;"
-                # Duplicate blocked within dedup_window_ms -> should be deduplicated!
+                r"printf '\033]7501;state=blocked:kind=permission:app=claude-code:msg=SGFuZGxlZCBhdCBkZXNr\033\\';"
+                r"sleep 0.1;"
+                r"printf '\033]7501;state=working:app=claude-code:msg=Q29udGludWluZw==\033\\';"
+                r"sleep 0.45;"
+                # C. Unhandled blocked (stays > 0.35s grace_ms) -> dispatches with Bark id!
                 r"printf '\033]7501;state=blocked:kind=permission:app=claude-code:msg=QXBwcm92ZSBkZXBsb3k/\033\\';"
-                r"sleep 0.25;"
-                # Child record inheriting effective_app=claude-code
-                r"printf '\033]7501;state=blocked:kind=question:id=worker/1:title=V29ya2VyIDE=:msg=V2hpY2ggYnJhbmNoPw==\033\\';"
-                r"sleep 0.3;"
+                r"sleep 0.6;"
+                # D. Resume working -> auto-dismisses previous blocked notification (delete="1")!
                 r"printf '\033]7501;state=working:app=claude-code:msg=UmVzdW1lZA==\033\\';"
-                r"sleep 0.3;"
+                r"sleep 0.4;"
+                # E. Child record unhandled blocked -> dispatches with own Bark id & effective_app=claude-code
+                r"printf '\033]7501;state=blocked:kind=question:id=worker/1:title=V29ya2VyIDE=:msg=V2hpY2ggYnJhbmNoPw==\033\\';"
+                r"sleep 0.6;"
+                # F. Long task finishes (total elapsed > 1.5s >= 0.8s) -> dispatches with duration & same root Bark id!
                 r"printf '\033]7501;state=done:app=claude-code:msg=RGVwbG95ZWQ=\033\\';"
-                r"sleep 0.3;"
+                r"sleep 0.6;"
+                # G. Error (grace_ms=0) -> immediate delivery!
                 r"printf '\033]7501;state=error:app=terraform:msg=QXBwbHkgZmFpbGVk\033\\';"
-                r"sleep 0.5"
+                r"sleep 0.4"
             )
             run_rex("new", "rex-smoke", "--json", "--", "/bin/sh", "-c", sh_cmd)
 
-            deadline = time.monotonic() + 8
-            while len(received) < 4 and time.monotonic() < deadline:
+            # Expect: 4 pushes (blocked, child blocked, done, error) + 1 auto-dismiss (on resume working)
+            # + 1 auto-dismiss of worker/1 when child exits (program_status_removed)
+            deadline = time.monotonic() + 10
+            while len(received) < 6 and time.monotonic() < deadline:
                 time.sleep(0.1)
 
             watcher_proc.terminate()
             w_out, w_err = watcher_proc.communicate(timeout=5)
 
-            assert len(received) == 4, f"expected 4 notifications, got {len(received)}: {received}\nSTDERR:\n{w_err}"
-            titles = [item["payload"]["title"] for item in received]
-            subtitles = [item["payload"]["subtitle"] for item in received]
-            bodies = [item["payload"]["body"] for item in received]
+            pushes = [item["payload"] for item in received if item["payload"].get("delete") != "1"]
+            dismisses = [item["payload"] for item in received if item["payload"].get("delete") == "1"]
+
+            assert len(pushes) == 4, f"expected 4 pushes, got {len(pushes)}: {pushes}\nSTDERR:\n{w_err}"
+            assert len(dismisses) >= 2, f"expected >=2 auto-dismiss calls, got {len(dismisses)}: {dismisses}\nSTDERR:\n{w_err}"
+
+            titles = [p["title"] for p in pushes]
+            subtitles = [p["subtitle"] for p in pushes]
+            bodies = [p["body"] for p in pushes]
 
             assert titles == [
                 "⚠ Claude Code · 需要授权",
@@ -300,11 +332,17 @@ def main():
             assert bodies[0].startswith("Approve deploy?"), bodies[0]
             assert bodies[1].startswith("Which branch?"), bodies[1]
             assert bodies[2].startswith("Deployed"), bodies[2]
+            assert "耗时:" in bodies[2], f"expected duration in done body: {bodies[2]}"
             assert bodies[3].startswith("Apply failed"), bodies[3]
-            assert received[0]["payload"]["icon"].endswith("/claudecode.png")
-            assert received[1]["payload"]["icon"].endswith("/claudecode.png")
-            assert "icon" not in received[3]["payload"]
-            print("PASS: Live OSC 7501 watcher (working ignored, dedup worked, child effective_app inherited, done/blocked/error delivered)")
+            assert pushes[0]["id"] == pushes[2]["id"] == pushes[3]["id"], "root records must share Bark id for in-place update"
+            assert pushes[1]["id"] != pushes[0]["id"] and "-worker_1-" in pushes[1]["id"], pushes[1]["id"]
+            dismissed_ids = [d["id"] for d in dismisses]
+            assert pushes[0]["id"] in dismissed_ids, f"expected root id dismissed on working resume: {dismissed_ids}"
+            assert pushes[1]["id"] in dismissed_ids, f"expected child id dismissed on program_status_removed: {dismissed_ids}"
+            assert pushes[0]["icon"].endswith("/claudecode.png")
+            assert pushes[1]["icon"].endswith("/claudecode.png")
+            assert "icon" not in pushes[3]
+            print("PASS: Live OSC 7501 watcher (short-task filter, grace cancel & fire, Bark id replace + auto-dismiss, duration, child effective_app)")
             print("\nREX_VERIFY_PASS")
         finally:
             try:

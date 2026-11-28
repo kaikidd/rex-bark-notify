@@ -32,6 +32,7 @@ local MESSAGES = {
     },
     session = "未命名会话",
     block = "未命名终端",
+    duration_prefix = "\n耗时: ",
   },
   en = {
     states = {
@@ -46,6 +47,7 @@ local MESSAGES = {
     },
     session = "Unnamed session",
     block = "Unnamed terminal",
+    duration_prefix = "\nDuration: ",
   },
 }
 
@@ -178,6 +180,9 @@ function M.build(cfg, ev, context, opts)
     app_id ~= "unknown" and app_id or "App"
   )
 
+  local duration = util.format_duration(context.duration_ms, cfg.locale)
+  local duration_line = duration ~= "" and (loc.duration_prefix .. duration) or ""
+
   local variables = {
     app = app_display,
     app_id = app_id,
@@ -200,12 +205,18 @@ function M.build(cfg, ev, context, opts)
     block_short_id = block_short_id,
     block_label = block_label,
     terminal_title = terminal_title,
+    duration = duration,
+    duration_line = duration_line,
   }
 
   local remote_url = M.uuremote_url(cfg.uuremote)
+  local default_bark_id = nil
+  if cfg.replace_by_record and not opts.no_id and block_id ~= "" then
+    default_bark_id = util.make_bark_id(block_id, record_id)
+  end
 
   -- 5-layer override precedence:
-  -- 1. Built-in defaults (including default avatar + uuremote URL)
+  -- 1. Built-in defaults (including default avatar + uuremote URL + Bark collapse/dismiss id)
   -- 2. Global `notification`
   -- 3. `states.<state>.notification`
   -- 4. `apps.<app_id>.notification`
@@ -213,9 +224,10 @@ function M.build(cfg, ev, context, opts)
   local options = {
     title = "{emoji} {app} · {state_label}",
     subtitle = "{session} / {block}",
-    body = "{message}\nApp: {app_id}\nBlock: {block_short_id}",
+    body = "{message}{duration_line}\nApp: {app_id}\nBlock: {block_short_id}",
     group = "rex-{app_id}",
   }
+  if default_bark_id and default_bark_id ~= "" then options.id = default_bark_id end
   if defaults and defaults.icon then options.icon = defaults.icon end
   if remote_url then options.url = remote_url end
 
@@ -250,6 +262,7 @@ function M.build(cfg, ev, context, opts)
 
   -- Leave room for APNs envelope; never truncate mid UTF-8 character.
   local byte_limits = {
+    id = 64,
     title = 240,
     subtitle = 240,
     group = 240,
@@ -257,7 +270,14 @@ function M.build(cfg, ev, context, opts)
   }
   for field, limit in pairs(byte_limits) do
     if type(payload[field]) == "string" then
-      payload[field] = util.truncate_utf8(payload[field], limit)
+      if field == "id" then
+        if #payload.id > limit then
+          local suffix = "-" .. util.hash32_hex(payload.id)
+          payload.id = util.truncate_utf8_prefix(payload.id, limit - #suffix) .. suffix
+        end
+      else
+        payload[field] = util.truncate_utf8(payload[field], limit)
+      end
     end
   end
 
@@ -269,7 +289,7 @@ function M.build(cfg, ev, context, opts)
     util.user_error("Notification payload exceeds 3000 bytes / 通知内容过长")
   end
 
-  return { payload = payload, variables = variables }
+  return { payload = payload, variables = variables, bark_id = payload.id }
 end
 
 function M.sample_event(state)
@@ -344,6 +364,7 @@ function M.sample_event(state)
     block_id = "block:01a20000-0000-7000-8000-000000a1b2c3",
     block_label = "Implement Bark notifications",
     terminal_title = "Codex",
+    duration_ms = 258000,
   }
 end
 

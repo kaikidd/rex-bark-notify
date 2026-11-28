@@ -27,9 +27,12 @@ M.VARIABLES = {
   block_short_id = true,
   block_label = true,
   terminal_title = true,
+  duration = true,
+  duration_line = true,
 }
 
 M.NOTIFICATION_FIELDS = {
+  id = true,
   title = true,
   subtitle = true,
   body = true,
@@ -60,6 +63,10 @@ local ROOT_KEYS = {
   retries = true,
   dedup_window_ms = true,
   rate_limit_ms = true,
+  grace_ms = true,
+  min_working_ms = true,
+  replace_by_record = true,
+  auto_dismiss = true,
   uuremote = true,
   notification = true,
   states = true,
@@ -144,11 +151,14 @@ end
 
 local function validate_states(val, label)
   check_keys(val, M.STATES, label)
-  local entry_keys = { enabled = true, notification = true }
+  local entry_keys = { enabled = true, notification = true, grace_ms = true }
   for _, entry in pairs(val) do
     check_keys(entry, entry_keys, label .. " entry")
     if entry.enabled ~= nil and type(entry.enabled) ~= "boolean" then
       util.user_error(label .. ".enabled must be boolean")
+    end
+    if entry.grace_ms ~= nil then
+      check_integer(entry.grace_ms, 0, 300000, label .. ".grace_ms")
     end
     if entry.notification ~= nil then
       validate_notification(entry.notification, label .. ".notification")
@@ -205,6 +215,10 @@ function M.normalize(raw, env)
     retries = 1,
     dedup_window_ms = 3000,
     rate_limit_ms = 1000,
+    grace_ms = 8000,
+    min_working_ms = 15000,
+    replace_by_record = true,
+    auto_dismiss = true,
     notification = {},
     states = {},
     apps = {},
@@ -221,6 +235,14 @@ function M.normalize(raw, env)
   check_integer(cfg.retries, 0, 2, "retries")
   check_integer(cfg.dedup_window_ms, 0, 60000, "dedup_window_ms")
   check_integer(cfg.rate_limit_ms, 0, 60000, "rate_limit_ms")
+  check_integer(cfg.grace_ms, 0, 300000, "grace_ms")
+  check_integer(cfg.min_working_ms, 0, 3600000, "min_working_ms")
+  if type(cfg.replace_by_record) ~= "boolean" then
+    util.user_error("replace_by_record must be boolean")
+  end
+  if type(cfg.auto_dismiss) ~= "boolean" then
+    util.user_error("auto_dismiss must be boolean")
+  end
 
   cfg.uuremote = validate_uuremote(cfg.uuremote == nil and {} or cfg.uuremote)
   validate_notification(cfg.notification, "notification")

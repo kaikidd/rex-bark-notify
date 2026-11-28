@@ -10,8 +10,38 @@ return function(T)
     T.eq(cfg.retries, 1)
     T.eq(cfg.dedup_window_ms, 3000)
     T.eq(cfg.rate_limit_ms, 1000)
+    T.eq(cfg.grace_ms, 8000)
+    T.eq(cfg.min_working_ms, 15000)
+    T.eq(cfg.replace_by_record, true)
+    T.eq(cfg.auto_dismiss, true)
     T.eq(cfg.uuremote.enabled, false)
     T.eq(cfg.uuremote.window_type, 0)
+  end)
+
+  T.test("config validates grace_ms, min_working_ms, replace_by_record, auto_dismiss, and notification.id", function()
+    local cfg = config.normalize({
+      grace_ms = 5000,
+      min_working_ms = 20000,
+      replace_by_record = false,
+      auto_dismiss = false,
+      notification = { id = "custom-{block_short_id}" },
+      states = {
+        error = { enabled = true, grace_ms = 0 },
+      },
+    })
+    T.eq(cfg.grace_ms, 5000)
+    T.eq(cfg.min_working_ms, 20000)
+    T.eq(cfg.replace_by_record, false)
+    T.eq(cfg.auto_dismiss, false)
+    T.eq(cfg.states.error.grace_ms, 0)
+    T.eq(cfg.notification.id, "custom-{block_short_id}")
+
+    T.throws(function() config.normalize({ grace_ms = -1 }) end, "grace_ms")
+    T.throws(function() config.normalize({ grace_ms = 300001 }) end, "grace_ms")
+    T.throws(function() config.normalize({ min_working_ms = -5 }) end, "min_working_ms")
+    T.throws(function() config.normalize({ replace_by_record = "yes" }) end, "replace_by_record")
+    T.throws(function() config.normalize({ auto_dismiss = 1 }) end, "auto_dismiss")
+    T.throws(function() config.normalize({ states = { done = { grace_ms = -1 } } }) end, "grace_ms")
   end)
 
   T.test("config rejects unknown root key without echoing key", function()

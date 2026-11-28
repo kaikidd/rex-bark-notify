@@ -117,4 +117,34 @@ return function(T)
     T.eq(done_err, nil)
     T.eq(done_res.attempts, 2)
   end)
+
+  T.test("bark.dismiss_payload and dismiss_async send id + delete=1", function()
+    T.eq(bark.dismiss_payload(""), nil)
+    local dp = bark.dismiss_payload("rex-995ea72e89b6")
+    T.eq(dp.id, "rex-995ea72e89b6")
+    T.eq(dp.delete, "1")
+
+    local cfg = config.normalize({ bark_url = "https://api.day.app/realkey", retries = 2 })
+    local captured_stdin
+    local queue = {}
+    local done_res, done_err
+    bark.dismiss_async(cfg, "rex-995ea72e89b6", function(res, err)
+      done_res, done_err = res, err
+    end, {
+      after = function(_, fn) queue[#queue + 1] = fn end,
+      exec_start = function(_, opts)
+        captured_stdin = opts.stdin
+        opts.stdout('{"code":200}\n200')
+        return {
+          running = function() return false end,
+          wait = function() return { ok = true, code = 0 } end,
+        }
+      end,
+    })
+    while #queue > 0 do table.remove(queue, 1)() end
+    T.eq(done_err, nil)
+    T.eq(done_res.attempts, 1)
+    T.match(captured_stdin, '\\"delete\\":\\"1\\"')
+    T.match(captured_stdin, '\\"id\\":\\"rex%-995ea72e89b6\\"')
+  end)
 end

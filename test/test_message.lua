@@ -164,4 +164,111 @@ return function(T)
       message.build(cfg, ev, ctx)
     end, "exceeds 3000 bytes")
   end)
+
+  T.test("message attaches stable Bark id (<=64B) and formats localized duration", function()
+    local cfg_zh = config.normalize({ locale = "zh-CN" })
+    local cfg_en = config.normalize({ locale = "en" })
+
+    local ev = {
+      name = "program_status_changed",
+      block_id = "block:01a2219a-db69-7a48-995e-a72e89b68a9a",
+      id = "worker/1",
+      record = { effective_app = "claude-code", state = "done", msg = "Refactored API" },
+    }
+    local ctx = {
+      session_label = "backend",
+      block_label = "Claude",
+      block_id = ev.block_id,
+      duration_ms = 258000, -- 4m 18s
+    }
+
+    local r_zh = message.build(cfg_zh, ev, ctx)
+    T.match(r_zh.payload.id, "^rex%-a72e89b68a9a%-worker_1%-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$")
+    T.eq(r_zh.bark_id, r_zh.payload.id)
+    T.truthy(#r_zh.payload.id <= 64)
+    T.match(r_zh.payload.body, "耗时: 4分18秒")
+    T.eq(r_zh.variables.duration, "4分18秒")
+
+    -- Distinct child record IDs that sanitize to the same prefix must NOT collide
+    local id_slash = util.make_bark_id(ev.block_id, "worker/1")
+    local id_under = util.make_bark_id(ev.block_id, "worker_1")
+    T.truthy(id_slash ~= id_under, "worker/1 and worker_1 must produce distinct Bark IDs")
+    T.eq(id_slash, util.make_bark_id(ev.block_id, "worker/1"), "same record_id must be stable")
+    T.truthy(#id_slash <= 64 and #id_under <= 64)
+
+    local r_en = message.build(cfg_en, ev, ctx)
+    T.match(r_en.payload.body, "Duration: 4m 18s")
+    T.eq(r_en.variables.duration, "4m 18s")
+
+    -- Without duration_ms, no empty duration line is rendered
+    local r_nodur = message.build(cfg_zh, ev, { session_label = "backend", block_label = "Claude", block_id = ev.block_id })
+    T.falsy(r_nodur.payload.body:find("耗时:", 1, true))
+
+    -- Long child record_id stays <= 64 bytes and distinct
+    local long_a = util.make_bark_id(ev.block_id, string.rep("segment/", 12) .. "a")
+    local long_b = util.make_bark_id(ev.block_id, string.rep("segment/", 12) .. "b")
+    T.truthy(#long_a <= 64 and #long_b <= 64)
+    T.truthy(long_a ~= long_b, "long record ids must hash distinctly")
+
+    -- no_id or replace_by_record=false or notification.id=false omits id
+    local r_noid = message.build(cfg_zh, ev, ctx, { no_id = true })
+    T.eq(r_noid.payload.id, nil)
+    local r_off = message.build(config.normalize({ replace_by_record = false }), ev, ctx)
+    T.eq(r_off.payload.id, nil)
+    local r_false = message.build(config.normalize({ notification = { id = false } }), ev, ctx)
+    T.eq(r_false.payload.id, nil)
+
+    -- RFC 3339 parser matches UTC epoch across timezone offsets
+    local t_utc = util.parse_rfc3339_ms("2026-11-28T10:02:06.500Z")
+    local t_pst = util.parse_rfc3339_ms("2026-11-28T02:02:06.500-08:00")
+    local t_cst = util.parse_rfc3339_ms("2026-11-28T18:02:06.750+08:00")
+    T.eq(t_utc, t_pst, "UTC and -08:00 of same instant must match")
+    T.eq(t_cst - t_utc, 250, "sub-second ms diff must be exact")
+  end)
+
+  T.test("overlong custom notification.id truncates on UTF-8 boundary for Chinese and emoji", function()
+    local function is_valid_utf8(s)
+      local i, len = 1, #s
+      while i <= len do
+        local b = s:byte(i)
+        local n
+        if b < 128 then n = 1
+        elseif b >= 194 and b <= 223 then n = 2
+        elseif b >= 224 and b <= 239 then n = 3
+        elseif b >= 240 and b <= 244 then n = 4
+        else return false end
+        if i + n - 1 > len then return false end
+        for j = 1, n - 1 do
+          local cb = s:byte(i + j)
+          if cb < 128 or cb > 191 then return false end
+        end
+        i = i + n
+      end
+      return true
+    end
+
+    local ev, ctx = message.sample_event("done")
+
+    -- Chinese (3 bytes/char): 24 * 3 = 72 bytes, straddles 55-byte prefix limit
+    local cfg_zh1 = config.normalize({ notification = { id = string.rep("界", 24) } })
+    local cfg_zh2 = config.normalize({ notification = { id = string.rep("界", 23) .. "好" } })
+    local id_zh1 = message.build(cfg_zh1, ev, ctx).payload.id
+    local id_zh1_again = message.build(cfg_zh1, ev, ctx).payload.id
+    local id_zh2 = message.build(cfg_zh2, ev, ctx).payload.id
+    T.truthy(#id_zh1 <= 64, "Chinese custom id <= 64 bytes")
+    T.truthy(is_valid_utf8(id_zh1), "Chinese custom id must be valid UTF-8")
+    T.eq(id_zh1, id_zh1_again, "same Chinese custom id must be deterministic")
+    T.truthy(id_zh1 ~= id_zh2, "different overlong Chinese custom ids must differ via hash suffix")
+
+    -- Emoji (4 bytes/char): straddles 55-byte prefix limit (both aligned and +1 byte offset)
+    local rocket = "\240\159\154\128" -- 🚀
+    local cfg_em1 = config.normalize({ notification = { id = string.rep(rocket, 20) } })
+    local cfg_em2 = config.normalize({ notification = { id = "x" .. string.rep(rocket, 20) } })
+    local id_em1 = message.build(cfg_em1, ev, ctx).payload.id
+    local id_em2 = message.build(cfg_em2, ev, ctx).payload.id
+    T.truthy(#id_em1 <= 64 and #id_em2 <= 64, "emoji custom ids <= 64 bytes")
+    T.truthy(is_valid_utf8(id_em1), "emoji custom id must be valid UTF-8")
+    T.truthy(is_valid_utf8(id_em2), "offset emoji custom id must be valid UTF-8")
+    T.truthy(id_em1 ~= id_em2)
+  end)
 end

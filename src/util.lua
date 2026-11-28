@@ -91,15 +91,10 @@ function M.sanitize_untrusted(value)
   return M.trim(s)
 end
 
--- UTF-8 byte-safe truncation that never splits a multibyte sequence.
--- Uses U+2026 HORIZONTAL ELLIPSIS (3 bytes in UTF-8) when truncated.
-function M.truncate_utf8(str, max_bytes)
-  if type(str) ~= "string" then return "" end
+-- Truncate a UTF-8 string to at most `max_bytes` bytes on a valid codepoint boundary (no ellipsis).
+function M.truncate_utf8_prefix(str, max_bytes)
+  if type(str) ~= "string" or max_bytes <= 0 then return "" end
   if #str <= max_bytes then return str end
-  if max_bytes <= 3 then
-    return str:sub(1, max_bytes)
-  end
-  local limit = max_bytes - 3
   local i = 1
   local last_end = 0
   local len = #str
@@ -114,13 +109,24 @@ function M.truncate_utf8(str, max_bytes)
       char_len = 2
     end
     local next_end = i + char_len - 1
-    if next_end > limit or next_end > len then
+    if next_end > max_bytes or next_end > len then
       break
     end
     last_end = next_end
     i = next_end + 1
   end
-  return str:sub(1, last_end) .. "\226\128\166"
+  return str:sub(1, last_end)
+end
+
+-- UTF-8 byte-safe truncation that never splits a multibyte sequence.
+-- Uses U+2026 HORIZONTAL ELLIPSIS (3 bytes in UTF-8) when truncated.
+function M.truncate_utf8(str, max_bytes)
+  if type(str) ~= "string" then return "" end
+  if #str <= max_bytes then return str end
+  if max_bytes <= 3 then
+    return M.truncate_utf8_prefix(str, max_bytes)
+  end
+  return M.truncate_utf8_prefix(str, max_bytes - 3) .. "\226\128\166"
 end
 
 -- RFC 3986 percent-encoding (equivalent to JS encodeURIComponent for query values).
@@ -226,6 +232,103 @@ function M.short_id(id)
   local body = t:match("^[^:]+:(.+)$") or t
   if #body <= 8 then return body end
   return "\226\128\166" .. body:sub(-6)
+end
+
+-- Pure Lua 5.1 32-bit DJB2 hash (no bitwise library required).
+function M.hash32_hex(str)
+  local h = 5381
+  for i = 1, #str do
+    h = (h * 33 + str:byte(i)) % 4294967296
+  end
+  return string.format("%08x", h)
+end
+
+-- Build a deterministic, ASCII-safe Bark notification ID (<= 64 bytes for APNs collapse-id).
+-- Always includes a hash of raw `record_id` for non-root records so characters replaced
+-- during sanitization (e.g. `worker/1` vs `worker_1`) never collide.
+function M.make_bark_id(block_id, record_id)
+  local blk = M.trim(block_id or "")
+  if blk == "" then return "" end
+  local body = (blk:match("^[^:]+:(.+)$") or blk):gsub("[^A-Za-z0-9]", "")
+  local blk_part = #body > 12 and body:sub(-12) or body
+  if blk_part == "" then
+    blk_part = M.hash32_hex(blk)
+  end
+  local base = "rex-" .. blk_part
+  local rec = M.trim(record_id or "")
+  if rec == "" then
+    return base
+  end
+  local suffix = "-" .. M.hash32_hex(rec)
+  local safe_rec = rec:gsub("[^A-Za-z0-9%.%-_]", "_")
+  local max_rec = 64 - #base - 1 - #suffix
+  if #safe_rec > max_rec then
+    safe_rec = safe_rec:sub(1, max_rec)
+  end
+  return base .. "-" .. safe_rec .. suffix
+end
+
+-- Format elapsed working duration in human-readable localized form.
+function M.format_duration(ms, locale)
+  if type(ms) ~= "number" or ms < 0 or ms ~= ms or ms == math.huge then
+    return ""
+  end
+  local zh = (locale == "zh-CN")
+  if ms < 1000 then
+    return zh and "<1秒" or "<1s"
+  end
+  local total_sec = math.floor(ms / 1000)
+  local hours = math.floor(total_sec / 3600)
+  local mins = math.floor((total_sec % 3600) / 60)
+  local secs = total_sec % 60
+  if hours > 0 then
+    if zh then
+      return string.format("%d小时%d分%d秒", hours, mins, secs)
+    end
+    return string.format("%dh %dm %ds", hours, mins, secs)
+  elseif mins > 0 then
+    if zh then
+      return string.format("%d分%d秒", mins, secs)
+    end
+    return string.format("%dm %ds", mins, secs)
+  else
+    if zh then
+      return string.format("%d秒", secs)
+    end
+    return string.format("%ds", secs)
+  end
+end
+
+-- Parse RFC 3339 timestamp (e.g. Rex `record.updated_at`) into UTC Unix epoch milliseconds,
+-- matching `os.time() * 1000` regardless of local timezone.
+function M.parse_rfc3339_ms(ts)
+  if type(ts) ~= "string" then return nil end
+  local y, mo, d, h, mi, s, frac, tz = ts:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt](%d%d):(%d%d):(%d%d)(%.?%d*)(.*)$")
+  if not y then return nil end
+  local t_local = os.time({
+    year = tonumber(y),
+    month = tonumber(mo),
+    day = tonumber(d),
+    hour = tonumber(h),
+    min = tonumber(mi),
+    sec = tonumber(s),
+  })
+  if not t_local then return nil end
+  local utc_of_t = os.time(os.date("!*t", t_local))
+  local local_offset = os.difftime(t_local, utc_of_t)
+  local ts_offset = 0
+  if tz and tz ~= "" and tz ~= "Z" and tz ~= "z" then
+    local sign, tzh, tzm = tz:match("^([%+%-])(%d%d):?(%d%d)$")
+    if sign then
+      ts_offset = (tonumber(tzh) * 3600 + tonumber(tzm) * 60) * (sign == "-" and -1 or 1)
+    end
+  end
+  local sub_ms = 0
+  if frac and #frac > 1 then
+    local digits = (frac:sub(2) .. "000"):sub(1, 3)
+    sub_ms = tonumber(digits) or 0
+  end
+  return (t_local + local_offset - ts_offset) * 1000 + sub_ms
 end
 
 function M.read_file(path)
